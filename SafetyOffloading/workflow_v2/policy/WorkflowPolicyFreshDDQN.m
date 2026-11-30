@@ -7,14 +7,16 @@ if isempty(score)
     score=2*X(:,8)-0.15*X(:,6)-0.10*X(:,9)+0.05*X(:,10);
 end
 score(categoricalKind(c,"STOP_PLAN"))=-1e6;
-% Rejecting a workflow is dominated whenever its first eligible stage can be
-% committed locally.  Keep the learned score from selecting this destructive
-% action through unsupported extrapolation in offline TD updates.
-for i=1:numel(c)
-    if c(i).kind~="REJECT_WORKFLOW", continue; end
-    for j=1:numel(c)
-        if c(j).kind=="COMMIT_LOCAL" && c(j).workflow_id==c(i).workflow_id
-            score(i)=-1e6; break
+% Default: mask REJECT when a local commit exists (legacy safety).
+% CPI campaign: set W.fresh_allow_reject_triage=true to allow oracle-style triage.
+allowReject=isfield(W,'fresh_allow_reject_triage') && logical(W.fresh_allow_reject_triage);
+if ~allowReject
+    for i=1:numel(c)
+        if c(i).kind~="REJECT_WORKFLOW", continue; end
+        for j=1:numel(c)
+            if c(j).kind=="COMMIT_LOCAL" && c(j).workflow_id==c(i).workflow_id
+                score(i)=-1e6; break
+            end
         end
     end
 end
@@ -63,16 +65,24 @@ if isempty(cache) || ~strcmp(char(cachePath),char(W.(wfield)))
     cachePath=W.(wfield);
 end
 if cache.dueling
-    h=max(0,X*cache.ew'+cache.eb);
+    din=size(cache.ew,2); Xuse=fitFeatDim(X,din);
+    h=max(0,Xuse*cache.ew'+cache.eb);
     z=mean(h,1);
     vh=max(0,z*cache.vw1'+cache.vb1); v=vh*cache.vw2'+cache.vb2;
     ah=max(0,[h repmat(z,size(h,1),1)]*cache.aw1'+cache.ab1);
     a=ah*cache.aw2'+cache.ab2;
     score=v+a-mean(a);
 else
-    h=max(0,X*cache.w1'+cache.b1);
+    din=size(cache.w1,2); Xuse=fitFeatDim(X,din);
+    h=max(0,Xuse*cache.w1'+cache.b1);
     score=h*cache.w2'+cache.b2;
 end
+end
+function Xuse=fitFeatDim(X,din)
+d=size(X,2);
+if d==din, Xuse=X; return; end
+if d>din, Xuse=X(:,1:din); return; end
+Xuse=[X zeros(size(X,1),din-d)];
 end
 function tf=categoricalKind(c,k)
 tf=false(numel(c),1); for i=1:numel(c), tf(i)=c(i).kind==k; end

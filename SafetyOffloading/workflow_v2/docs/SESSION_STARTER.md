@@ -2,7 +2,8 @@
 
 **Purpose:** Self-contained briefing for a new agent/session. No prior context needed.  
 **Written:** 2026-11-28  
-**Repo state at handoff:** commit `6b52789`, branch `master`, remote `https://github.com/dash8890/safety-v2x-pipeline-clean`
+**Updated:** 2026-11-28 (Steps 1–2 complete: Run17 multi-seed confirmed; BC regenerated)  
+**Repo state at handoff:** commit `80851c1` + uncommitted BC-regen artefacts, branch `master`, remote `https://github.com/dash8890/safety-v2x-pipeline-clean`
 
 ---
 
@@ -18,86 +19,82 @@ A research project to train a **Dueling Double DQN (DDQN)** agent to outperform 
 
 ---
 
-## 2. Confirmed State (as of 2026-11-28)
+## 2. Confirmed State (as of 2026-11-28 late UTC)
 
-### 2.1 The BC checkpoint is degenerate
+### 2.1 BC has been regenerated (was degenerate; now remote-capable)
 
-`drl/outputs/fresh_candidate_bc.json` was trained from a broken demonstration set: all 150 labels were the same candidate index; source rollouts achieved zero remote stages. It is a pure local-only policy.
+**Old (degenerate) checkpoint** preserved at `drl/outputs/fresh_candidate_bc.degenerate.json`:
+all 150 v5 labels were `REJECT_WORKFLOW` (DropLowCongest + `phased_values` off ⇒ every workflow value=1 ⇒ always drop). TU=8, 0 remote stages.
 
-**Direct evaluation result:**
+**New checkpoint** at `drl/outputs/fresh_candidate_bc.json` (590 demos from `workflow_fresh_expert`, dataset `outputs/p3_bc_dataset_v6`):
 
-| Checkpoint | Policy | Seed 1301 | Seed 1302 | Remote stages |
-|---|---|---:|---:|---:|
-| `fresh_candidate_bc.json` | `workflow_fresh_bc` | TU 8 | TU 8 | 0 / 0 |
+| Checkpoint | Policy | Seed 1301 | Seed 1302 | Remote stages | Mean |
+|---|---|---:|---:|---:|---:|
+| degenerate BC | `workflow_fresh_bc` | 8 | 8 | 0 / 0 | 8 |
+| **new BC (v6)** | `workflow_fresh_bc` | **19** | **29** | **22 / 30** | **24** |
+| Run17 B12 | `workflow_fresh_ddqn` | 24 | 23 | >0 | 23.5 |
 
-Evaluated via `runP4CheckpointSeedSweep.m` (committed 6b52789).
+Evaluated via `runP4CheckpointSeedSweep` with `label="bc"`.
 
-### 2.2 "BC=24" was mislabelled — DRL has beaten BC
+### 2.2 Run17 B12 generalises (Step 1 complete)
 
-The validation function `runP4OnlineBlockProbes.m` (line 16) always uses `workflow_fresh_ddqn` with the block's `policy.json`. It never evaluates `fresh_candidate_bc.json`. Every "BC=24" figure in earlier documentation was actually Run17 B12's trained DRL policy.
+Seeds 1303–1312 (`outputs/p4_seed_sweep_1303_1312/run17_b12/`): mean TU **24.0** (range 10–30; 8/10 seeds ≥ 23). Degenerate BC on the same seeds was flat TU=8.
 
-**Actual picture:**
-- Real BC = TU=8 (degenerate, local-only)
-- Run17 B12 = TU=24 (seed1301), TU=23 (seed1302) — a genuine DRL result
-- DRL has beaten BC by **+15 to +16 TU**. The research objective is achieved on seeds 1301/1302.
+### 2.3 Research picture after valid BC
 
-### 2.3 Why DRL doesn't converge reliably (unified answer)
+On seeds 1301/1302, **new BC mean = 24 ties Run17 B12 mean = 23.5**. Per-seed: DRL wins 1301 (+5), BC wins 1302 (+6). The old “DRL beats BC by +15” claim was against the degenerate checkpoint only.
 
-BC has zero coverage of `REQUEST_REMOTE_COMMIT` (zero remote stages in training data). DRL starts from a degenerate initialization where Q(REQUEST_REMOTE_COMMIT) is pure bootstrap noise.
+Before claiming DRL>BC for the paper, compare new BC vs Run17 B12 on seeds 1303–1312 (and/or train Run22 from the new BC with CQL).
 
-- Run17 succeeded because noise happened to consistently overestimate Q(REQUEST_REMOTE_COMMIT) early → policy tried it → got reward → reinforced it (lucky positive feedback loop)
-- All other runs: noise was insufficient → never escaped local-only attractor → TU≈11–12
-- This is the deadly triad (Sutton & Barto §11.3: off-policy TD + function approximation + bootstrapping) operating on a dataset with zero coverage of the high-value action
+### 2.4 Why earlier DRL runs failed to converge
 
-**CQL is counterproductive until BC is regenerated.** CQL pessimistically suppresses OOD Q-values — which means it suppresses REQUEST_REMOTE_COMMIT Q-values (entirely OOD from degenerate BC). Using `--cql-alpha > 0` now would lock every run into local-only behavior. `train_fresh_p4_ddqn.py` has CQL implemented via `--cql-alpha` (default 0.0 = disabled) — leave it disabled.
+Degenerate BC had zero `REQUEST_REMOTE_COMMIT` coverage. DRL had to discover remote commit via bootstrap noise (Run17 luck). With valid BC, CQL is now appropriate (`--cql-alpha 0.1`).
 
-### 2.4 Feasibility analysis — traces are Run17 B12, not BC
+### 2.5 Feasibility / accumulation notes (unchanged)
 
-The channel feasibility analysis (TU=24 ceiling on seeds 1301/1302 due to edge congestion) was run on Run17 B12 traces. The finding is still valid: Run17 B12 hits a wall at TU=24 because 6 late-arriving workflows face 400–560ms queuing delay that exhausts the 750ms deadline. This is a ceiling for Run17 B12's policy, not BC's ceiling.
-
-### 2.5 Block accumulation works
-
-`run_p4_online60_training.ps1` line 107 (`$weights=$policy`) propagates each block's output policy into `$weights` for the next block. The handover's earlier claim "no accumulation" was wrong. What's missing is a performance floor guard — no revert to previous checkpoint if a block degrades.
+- TU≈24 on 1301 under Run17 is near an edge-congestion ceiling for late arrivals (not channel loss).
+- Block accumulation in `run_p4_online60_training.ps1` works; missing piece is a performance floor guard.
 
 ---
 
 ## 3. Correct Next Steps (in order)
 
-### Step 1 — Verify Run17 B12 generalises across seeds
+### Step 1 — Verify Run17 B12 generalises — DONE
+
+Mean TU=24.0 on seeds 1303–1312.
+
+### Step 2 — Regenerate BC from remote-capable expert — DONE
+
+Implemented `policy/WorkflowPolicyFreshExpert.m` (A/C/D local, B remote after `hasCommitment`).  
+Collected via `run_p4_regen_bc_v6.ps1` → `outputs/p3_bc_dataset_v6` (590 demos, 150 remote).  
+BC train accuracy 99.8%. Verified on 1301/1302: mean TU=24 with remote stages > 0.
+
+### Step 3 — Multi-seed BC vs Run17 (recommended before Run22)
 
 ```matlab
-runP4CheckpointSeedSweep('outputs/seed_sweep_run17b12', ...
-    'outputs/p4_corrected_run17/training/update12/policy.json', ...
-    1303:1312, 'run17b12');
+runP4CheckpointSeedSweep('outputs/seed_sweep_bc_v6_1303_1312', ...
+    'drl/outputs/fresh_candidate_bc.json', 1303:1312, 'bc');
 ```
 
-If mean TU ≥ 20 across seeds 1303–1312: Run17 B12 is robust. If bimodal (some seeds 24, others 8): seed-dependent, but still worth publishing with the BC regen.
+Compare to existing Run17 sweep mean 24.0. If BC ≈ Run17 across seeds, DRL has not yet beaten a valid baseline; Run22 must improve further.
 
-### Step 2 — Regenerate BC from a remote-capable expert (prerequisite for paper)
+### Step 4 — Run22 with CQL + floor-guarded accumulation
 
-The paper needs a legitimate BC baseline. Steps:
-1. Write a remote-capable expert demonstrator under current `WorkflowCandidateBuilder` rules — specifically, the expert must select `REQUEST_REMOTE_COMMIT` after `hasCommitment(workflow_id)` is true
-2. Collect ≥150 demonstration rollouts where remote stage count > 0
-3. Retrain BC from those demonstrations using the existing BC training pipeline
-4. Verify: `runP4CheckpointSeedSweep` with `label="bc"` on seeds 1301/1302 — expect TU ≈ 20–24
-5. The 15→16 feature migration tool (`drl/migrate_fresh_bc_15_to_16.py`) is available if the expert only produces a 15-feature checkpoint
-
-### Step 3 — Run22 with CQL + floor-guarded accumulation (after Step 2)
-
-Only after valid BC exists:
-- Enable CQL: `--cql-alpha 0.1` in `run_p4_online60_training.ps1`'s training call
-- Add floor guard: after each block, quick 2-seed validation; revert `$weights` to previous block if TU drops > 2 below previous
-- Use `-RunId 22` (runs 1–21 exhausted)
+Now that valid BC exists:
+- Enable CQL: `--cql-alpha 0.1` in `run_p4_online60_training.ps1`
+- Add floor guard: after each block, 2-seed validation; revert `$weights` if TU drops > 2
+- Init from **new** `fresh_candidate_bc.json`
+- Use `-RunId 22`
 
 ---
 
 ## 4. What NOT to Do
 
-- **Do not use `--cql-alpha > 0`** until BC is regenerated. It will lock the policy into local-only behavior.
-- **Do not use `runP4OnlineBlockProbes` to evaluate BC.** It routes through `workflow_fresh_ddqn`, not `workflow_fresh_bc`. Use `runP4CheckpointSeedSweep` with `label="bc"` for BC evaluation.
-- **Do not resume paused runs 2 or 3.** They used the degenerate BC initialization. Any result from them is against a broken baseline.
-- **Do not interpret Run17 B12=23.5 as "near BC."** Actual BC is TU=8. Run17 B12 is +15.5 TU above BC.
-- **Do not rerun the LOCAL-ONLY ablation.** It reproduced degenerate BC behavior (TU=8), not a useful experiment.
+- **Do not restore** `fresh_candidate_bc.degenerate.json` as the live BC path.
+- **Do not use `runP4OnlineBlockProbes` to evaluate BC.** It routes through `workflow_fresh_ddqn`. Use `runP4CheckpointSeedSweep` with `label="bc"`.
+- **Do not resume paused runs 2 or 3.** They used the degenerate BC initialization.
+- **Do not claim +15 TU over BC** without specifying that was against the degenerate checkpoint.
+- **Do not rerun the LOCAL-ONLY ablation.**
 
 ---
 
@@ -105,20 +102,18 @@ Only after valid BC exists:
 
 | Item | Path (relative to `SafetyOffloading/workflow_v2/`) |
 |---|---|
-| **HANDOVER document** (full diagnosis + run history) | `docs/HANDOVER_DRL_P4.md` |
+| **HANDOVER document** | `docs/HANDOVER_DRL_P4.md` |
 | Best DRL policy (Run17 B12) | `outputs/p4_corrected_run17/training/update12/policy.json` |
-| Best replay buffer (5792 transitions) | `outputs/p4_corrected_run17/training/update12/replay.npz` |
-| BC checkpoint (degenerate — do not use as baseline) | `drl/outputs/fresh_candidate_bc.json` |
+| **New BC checkpoint** | `drl/outputs/fresh_candidate_bc.json` |
+| Degenerate BC backup | `drl/outputs/fresh_candidate_bc.degenerate.json` |
+| New BC demos | `outputs/p3_bc_dataset_v6/` |
+| Fresh expert policy | `policy/WorkflowPolicyFreshExpert.m` |
+| BC regen script | `run_p4_regen_bc_v6.ps1` |
+| BC eval 1301/1302 | `outputs/seed_sweep_bc_v6_1301_1302/seed_sweep_results.json` |
+| Run17 sweep 1303–1312 | `outputs/p4_seed_sweep_1303_1312/run17_b12/seed_sweep_results.json` |
 | DDQN trainer (CQL via --cql-alpha) | `drl/train_fresh_p4_ddqn.py` |
 | 60-rollout training orchestrator | `run_p4_online60_training.ps1` |
 | Checkpoint seed sweep evaluator | `runP4CheckpointSeedSweep.m` |
-| Block validation function (uses workflow_fresh_ddqn) | `runP4OnlineBlockProbes.m` |
-| 15→16 feature migration tool | `drl/migrate_fresh_bc_15_to_16.py` |
-| Convergence evaluator | `drl/evaluate_dueling_convergence.py` |
-| MATLAB DRL policy inference | `policy/WorkflowPolicyCausalDDQN.m` |
-| MATLAB BC policy inference | `policy/WorkflowPolicyFreshDDQN.m` |
-| WiLab bridge dispatcher | `wilab/spv2xWorkflowBridge.m` |
-| Run17 diagnostics | `outputs/p4_corrected_run17/convergence_diagnostics.json` |
 
 ---
 
@@ -137,7 +132,7 @@ Training:
   - Step-λ: flat 0.01 for global_update 0–239, linear decay to 0 for 240–479
   - --bc-weight 0.0 (BC regularisation disabled; BC used only as weight init)
   - --total-updates 480, --global-update-start (block-1)*40
-  - --cql-alpha 0.0 (disabled — do not enable until BC is regenerated)
+  - --cql-alpha 0.0 until Run22; then start at 0.1 against regenerated BC
 ```
 
 ---
@@ -157,4 +152,4 @@ Training:
 
 ## 8. The One-Paragraph Summary
 
-The frozen BC checkpoint is degenerate (TU=8, zero remote stages) — not the TU=24 baseline previously documented. Run17 B12 (TU=24/23) is a genuine DRL result that outperforms actual BC by +15 to +16 TU, achieved by learning to use REQUEST_REMOTE_COMMIT that BC never learned. DRL non-convergence across 21 runs is explained by the BC training data having zero coverage of REQUEST_REMOTE_COMMIT — DRL must discover it through bootstrap noise, which only Run17 did reliably. The correct next steps are: (1) verify Run17 B12 generalises across seeds 1303–1312, (2) regenerate BC from a remote-capable expert, (3) run Run22 with CQL + floor guard using the new BC. CQL is implemented but must stay disabled until valid BC exists. Everything needed is in `docs/HANDOVER_DRL_P4.md` and the files listed in Section 5.
+The old BC checkpoint was degenerate (TU=8, zero remote stages) because DropLowCongest demos rejected every workflow under the P3 config. Run17 B12 (mean TU=24 on seeds 1303–1312) remains a strong DRL artefact. BC has now been regenerated from `workflow_fresh_expert` (A/C/D local, B remote): 590 demos with 150 `REQUEST_REMOTE_COMMIT` labels; on seeds 1301/1302 the new BC scores TU 19/29 (mean 24) with remote stages 22/30. Against this valid baseline, Run17 no longer wins on mean TU over the two validation seeds. Next: multi-seed BC vs Run17 comparison, then Run22 with CQL + floor guard initialised from the new BC.

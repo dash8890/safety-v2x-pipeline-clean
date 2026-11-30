@@ -71,6 +71,7 @@ W.phase_split_s=getf(cfg.workflow,'phase_split_s',0.16);
 W.advertisement_ttl_s=getf(cfg.workflow,'advertisement_ttl_s',0.30);
 W.advertisement_period_s=getf(cfg.workflow,'advertisement_period_s',0.10);
 W.fresh_ddqn_epsilon=getf(cfg.workflow,'fresh_ddqn_epsilon',0);
+W.fresh_allow_reject_triage=isfield(cfg.workflow,'fresh_allow_reject_triage') && logical(cfg.workflow.fresh_allow_reject_triage);
 if isfield(cfg.workflow,'fresh_weights_json')
     W.fresh_weights_json=string(cfg.workflow.fresh_weights_json);
 end
@@ -587,8 +588,14 @@ if pol=="workflow_local_only"
         'workflow_id',a.workflow_id,'detail',string(a.detail)); %#ok<AGROW>
     return
 end
-if pol=="workflow_fresh_ddqn" || pol=="workflow_fresh_bc"
-    [a,X]=WorkflowPolicyFreshDDQN(W);
+if pol=="workflow_fresh_ddqn" || pol=="workflow_fresh_bc" || pol=="workflow_fresh_expert" || pol=="workflow_congestion_oracle"
+    if pol=="workflow_fresh_expert"
+        [a,X]=WorkflowPolicyFreshExpert(W);
+    elseif pol=="workflow_congestion_oracle"
+        [a,X]=WorkflowPolicyCongestionOracle(W);
+    else
+        [a,X]=WorkflowPolicyFreshDDQN(W);
+    end
     c=WorkflowCandidateBuilder(W); ix=0;
     for ci=1:numel(c)
         if c(ci).kind==a.kind && c(ci).workflow_id==a.workflow_id && c(ci).stage_id==a.stage_id && c(ci).helper_id==a.helper_id && c(ci).edge_id==a.edge_id, ix=ci; break; end
@@ -599,6 +606,10 @@ if pol=="workflow_fresh_ddqn" || pol=="workflow_fresh_bc"
         W.fresh_trace(end+1)=struct('t_s',nowS,'candidate_features',X,'action_index',ix, ...
             'kind',a.kind,'detail',a.detail,'coverage_bin',coverageBin, ...
             'utility_before',totalUtility(W)); %#ok<AGROW>
+        if isfield(W,'collect_fresh_demos') && W.collect_fresh_demos
+            W.fresh_demo_log(end+1)=struct('t_s',nowS,'candidate_features',X, ...
+                'action_index',ix,'kind',a.kind); %#ok<AGROW>
+        end
     end
     W=WorkflowActionValidator('apply',W,a);
     W.decision_log(end+1)=struct('t_s',nowS,'policy',pol,'action',string(a.kind), ...

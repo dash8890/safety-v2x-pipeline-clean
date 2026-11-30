@@ -2,6 +2,7 @@
 """Fit fresh candidate-index BC from WiLab causal-joint demonstrations."""
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
 import numpy as np
 import torch
@@ -9,7 +10,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 ROOT=Path(__file__).resolve().parent
-DATA=ROOT.parent/'outputs'/'p3_bc_dataset_v5'
+_data = os.environ.get('FRESH_BC_DATA', '').strip()
+DATA=Path(_data) if _data else (ROOT.parent/'outputs'/'p3_bc_dataset_v6')
+if not DATA.exists():
+    legacy = ROOT.parent/'outputs'/'p3_bc_dataset_v5'
+    DATA = legacy if legacy.exists() else DATA
 OUT=ROOT/'outputs'; OUT.mkdir(exist_ok=True)
 
 class Scorer(nn.Module):
@@ -29,6 +34,7 @@ def load():
     return rows
 
 def main():
+    print(f'DATA={DATA}', flush=True)
     torch.manual_seed(17); np.random.seed(17); data=load(); model=Scorer(); opt=torch.optim.Adam(model.parameters(),lr=1e-3)
     for epoch in range(80):
         np.random.shuffle(data); losses=[]; correct=0

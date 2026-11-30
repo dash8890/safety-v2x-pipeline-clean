@@ -18,7 +18,9 @@ REPLAY = ROOT / "outputs" / "fresh_p4_replay.npz"
 BC = ROOT / "outputs" / "fresh_candidate_bc.json"
 OUT = ROOT / "outputs" / "fresh_ddqn.json"
 REPORT = ROOT / "outputs" / "fresh_p4_train_report.json"
-DEMO = ROOT.parent / "outputs" / "p3_bc_dataset_v5"
+_DEMO_V6 = ROOT.parent / "outputs" / "p3_bc_dataset_v6"
+_DEMO_V5 = ROOT.parent / "outputs" / "p3_bc_dataset_v5"
+DEMO = _DEMO_V6 if _DEMO_V6.exists() else _DEMO_V5
 GAMMA3 = 0.99 ** 3
 
 
@@ -70,6 +72,9 @@ class NoisyLinear(nn.Module):
         return F.linear(x, w, b)
 
 
+INPUT_DIM = 22  # 16 legacy causal + 6 congestion/feasibility (CPI plan)
+
+
 class DuelingQ(nn.Module):
     """Q(s,a)=V(s)+A(s,a)-mean_a A(s,a), for a variable candidate set.
 
@@ -78,9 +83,10 @@ class DuelingQ(nn.Module):
     NoisyLinear was removed because its sigma failed to anneal, causing the
     advantage head to oscillate increasingly after block 9.
     """
-    def __init__(self):
+    def __init__(self, input_dim: int = INPUT_DIM):
         super().__init__()
-        self.encoder = nn.Sequential(nn.Linear(16, 96), nn.ReLU())
+        self.input_dim = int(input_dim)
+        self.encoder = nn.Sequential(nn.Linear(self.input_dim, 96), nn.ReLU())
         self.value = nn.Sequential(nn.Linear(96, 64), nn.ReLU(), nn.Linear(64, 1))
         self.advantage = nn.Sequential(
             nn.Linear(192, 64), nn.ReLU(), nn.Linear(64, 1))
@@ -90,9 +96,19 @@ class DuelingQ(nn.Module):
             if isinstance(m, NoisyLinear):
                 m.sample_noise()
 
+    def _fit_in(self, x: torch.Tensor) -> torch.Tensor:
+        d = x.shape[-1]
+        if d == self.input_dim:
+            return x
+        if d > self.input_dim:
+            return x[..., :self.input_dim]
+        pad = torch.zeros(*x.shape[:-1], self.input_dim - d, dtype=x.dtype, device=x.device)
+        return torch.cat((x, pad), dim=-1)
+
     def components(self, x):
         if x.ndim == 1:
             x = x[None, :]
+        x = self._fit_in(x)
         h = self.encoder(x)
         state = h.mean(dim=0, keepdim=True)
         value = self.value(state).squeeze(-1).expand(h.shape[0])
@@ -104,26 +120,44 @@ class DuelingQ(nn.Module):
         return value + advantage - advantage.mean()
 
 
+def _pad_or_trim_linear_in(weight: torch.Tensor, bias: torch.Tensor, in_dim: int):
+    """Adapt a Linear.*.weight [out,in_old] to [out,in_dim] by pad(0) or trim."""
+    out_dim, in_old = weight.shape
+    if in_old == in_dim:
+        return weight, bias
+    new_w = torch.zeros(out_dim, in_dim, dtype=weight.dtype)
+    copy_in = min(in_old, in_dim)
+    new_w[:, :copy_in] = weight[:, :copy_in]
+    return new_w, bias
+
+
 def load_state(model: DuelingQ, path: Path) -> None:
     doc = json.loads(path.read_text())
     state = doc["state_dict"]
     tensors = {k: torch.tensor(v) for k, v in state.items()}
+    in_dim = int(getattr(model, "input_dim", INPUT_DIM))
     if doc.get("architecture") == "dueling_ddqn":
-        # Weights saved by write_model use standard names (weight/bias, no _mu suffix).
-        # Load them into the model, mapping standard names → NoisyLinear.weight_mu where needed.
         own = dict(model.named_parameters())
-        own_buf = dict(model.named_buffers())
         for k, t in tensors.items():
-            if k in own:
-                own[k].data.copy_(t)
-            elif k.replace('.weight', '.weight_mu') in own:
-                own[k.replace('.weight', '.weight_mu')].data.copy_(t)
-            elif k.replace('.bias', '.bias_mu') in own:
-                own[k.replace('.bias', '.bias_mu')].data.copy_(t)
+            key = k
+            if key not in own and key.replace('.weight', '.weight_mu') in own:
+                key = key.replace('.weight', '.weight_mu')
+            elif key not in own and key.replace('.bias', '.bias_mu') in own:
+                key = key.replace('.bias', '.bias_mu')
+            if key not in own:
+                continue
+            if key.endswith("encoder.0.weight") or key.endswith("encoder.0.weight_mu"):
+                t, _ = _pad_or_trim_linear_in(t, own[key.replace("weight", "bias").replace("weight_mu", "bias_mu")].data, in_dim)
+            if own[key].shape == t.shape:
+                own[key].data.copy_(t)
+            elif own[key].ndim == 2 and t.ndim == 2 and own[key].shape[0] == t.shape[0]:
+                padded, _ = _pad_or_trim_linear_in(t, torch.zeros(t.shape[0]), own[key].shape[1])
+                own[key].data.copy_(padded)
         return
     if "net.0.weight" in tensors:
-        model.encoder[0].weight.data.copy_(tensors["net.0.weight"])
-        model.encoder[0].bias.data.copy_(tensors["net.0.bias"])
+        w, b = _pad_or_trim_linear_in(tensors["net.0.weight"], tensors["net.0.bias"], in_dim)
+        model.encoder[0].weight.data.copy_(w)
+        model.encoder[0].bias.data.copy_(b)
 
 
 def load_demos():
@@ -162,7 +196,7 @@ def write_model(path: Path, model: DuelingQ, source: str) -> None:
             continue
         k = k.replace('_mu', '')
         state[k] = v.detach().tolist()
-    path.write_text(json.dumps({"architecture": "dueling_ddqn", "input_dim": 16,
+    path.write_text(json.dumps({"architecture": "dueling_ddqn", "input_dim": int(getattr(model, "input_dim", INPUT_DIM)),
                                 "encoder_hidden": 96, "head_hidden": 64, "state_dict": state,
                                 "source": source}))
 
@@ -206,6 +240,14 @@ def main():
                         help="Total optimizer updates in the full training run (1280 for 16 main blocks)")
     parser.add_argument("--bc-weight", type=float, default=0.50,
                         help="BC regularisation weight; 0.0 disables BC loss entirely (keeps BC init)")
+    parser.add_argument("--anchor-policy", type=Path, default=None,
+                        help="Frozen reference policy to stay close to during online TD updates")
+    parser.add_argument("--anchor-weight", type=float, default=0.0,
+                        help="Cross-entropy weight toward anchor-policy greedy actions on replay states")
+    parser.add_argument("--td-weight", type=float, default=1.0,
+                        help="Scale on the TD/Bellman term. BC warm starts are classifiers, not "
+                             "calibrated Q-functions; use <<1 (or 0) until value scale is stable.")
+    parser.add_argument("--lr", type=float, default=1e-4, help="Adam learning rate")
     parser.add_argument("--cql-alpha", type=float, default=0.0,
                         help="Conservative Q-Learning penalty weight; 0.0 disables CQL")
     args = parser.parse_args()
@@ -216,7 +258,12 @@ def main():
     rare = np.asarray([bool(x["rare"]) for x in data])
     q = DuelingQ(); load_state(q, args.init if args.init and args.init.is_file() else BC)
     target = DuelingQ(); target.load_state_dict(q.state_dict()); target.eval()
-    opt = torch.optim.Adam(q.parameters(), lr=1e-4)
+    anchor = None
+    if args.anchor_policy and args.anchor_policy.is_file():
+        anchor = DuelingQ()
+        load_state(anchor, args.anchor_policy)
+        anchor.eval()
+    opt = torch.optim.Adam(q.parameters(), lr=args.lr)
     priorities = np.ones(len(data), np.float64)
     demos = load_demos()
     history = []
@@ -229,57 +276,71 @@ def main():
         abs_td_errors = []
         sampled_rewards = []
         global_update = args.global_update_start + epoch
-        for idx in draw(priorities, rare, min(2000, max(512, len(data) // 2)), rng):
-            row = data[idx]
-            sampled_rewards.append(float(row["reward"]))
-            cur = torch.tensor(row["cur"]); nxt = torch.tensor(row["next"])
-            q.sample_noise()
-            _val, _adv = q.components(cur)
-            qa = (_val + _adv - _adv.mean())[int(row["action"])]
-            with torch.no_grad():
-                if row["done"] or len(nxt) == 0:
-                    y = torch.tensor(float(row["reward"]))
+        # Replay-state CE toward the frozen warm-start policy (no Bellman).
+        # Important: thousands of Adam CE steps on an already-matched policy still
+        # move shared features and flip borderline actions elsewhere (seen as
+        # 1302 28→25 with agreement~0.99). For td_weight<=0, keep identity hold.
+        if args.td_weight <= 0:
+            losses.append(0.0)
+            abs_td_errors.append(0.0); cql_penalties.append(0.0); sampled_rewards.append(0.0)
+        elif args.td_weight > 0:
+            for idx in draw(priorities, rare, min(2000, max(512, len(data) // 2)), rng):
+                row = data[idx]
+                sampled_rewards.append(float(row["reward"]))
+                cur = torch.tensor(row["cur"]); nxt = torch.tensor(row["next"])
+                q.sample_noise()
+                _val, _adv = q.components(cur)
+                qa = (_val + _adv - _adv.mean())[int(row["action"])]
+                with torch.no_grad():
+                    if row["done"] or len(nxt) == 0:
+                        y = torch.tensor(float(row["reward"]))
+                    else:
+                        online = q(nxt); pick = int(online.argmax())
+                        y = torch.tensor(float(row["reward"])) + GAMMA3 * target(nxt)[pick]
+                td = qa - y
+                # λ=0.01 through first half (blocks 1-6), then linear decay to 0 by block 12.
+                half = args.total_updates // 2
+                if global_update < half:
+                    lam = 0.01
                 else:
-                    online = q(nxt); pick = int(online.argmax())
-                    y = torch.tensor(float(row["reward"])) + GAMMA3 * target(nxt)[pick]
-            td = qa - y
-            # λ=0.01 through first half (blocks 1-6), then linear decay to 0 by block 12.
-            # First half: same as run13 which got TU=23 at block 8.
-            # Second half: decaying so late training is free (run11 stability pattern).
-            half = args.total_updates // 2
-            if global_update < half:
-                lam = 0.01
-            else:
-                lam = max(0.0, 0.01 * 2.0 * (1.0 - global_update / args.total_updates))
-            # CQL penalises high values for actions outside the dataset action.
-            # This is logsumexp(Q(s,.)) - Q(s,a_data), the sign appropriate for
-            # minimisation.  The inverse sign would encourage OOD overestimation.
-            cql_penalty = torch.logsumexp(q(cur), dim=0) - qa
-            loss = (F.smooth_l1_loss(qa, y) + lam * _adv.mean() ** 2
-                    + args.cql_alpha * cql_penalty)
-            opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(q.parameters(), 5); opt.step()
-            priorities[idx] = abs(float(td.detach())) + 1e-3
-            losses.append(float(loss.detach()))
-            cql_penalties.append(float(cql_penalty.detach()))
-            abs_td_errors.append(abs(float(td.detach())))
+                    lam = max(0.0, 0.01 * 2.0 * (1.0 - global_update / args.total_updates))
+                cql_penalty = torch.logsumexp(q(cur), dim=0) - qa
+                loss = (args.td_weight * F.smooth_l1_loss(qa, y) + lam * _adv.mean() ** 2
+                        + args.cql_alpha * cql_penalty)
+                if anchor is not None and args.anchor_weight > 0:
+                    with torch.no_grad():
+                        anchor_target = torch.tensor([int(anchor(cur).argmax())])
+                    loss = loss + args.anchor_weight * F.cross_entropy(q(cur)[None, :], anchor_target)
+                opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(q.parameters(), 5); opt.step()
+                priorities[idx] = abs(float(td.detach())) + 1e-3
+                losses.append(float(loss.detach()))
+                cql_penalties.append(float(cql_penalty.detach()))
+                abs_td_errors.append(abs(float(td.detach())))
         # BC retention decays globally over the full training budget.
-        retention = max(0.0, args.bc_weight * max(0.0, 1.0 - global_update / args.total_updates))
-        if retention > 0 and demos:
-            for x, y in [demos[k] for k in rng.choice(len(demos), min(128, len(demos)), replace=False)]:
-                loss = retention * F.cross_entropy(q(torch.tensor(x))[None, :], torch.tensor([y]))
-                opt.zero_grad(); loss.backward(); opt.step()
-        if (epoch + 1) % 5 == 0:
+        # Skip when td_weight<=0 (identity hold): demo CE also Adam-steps shared
+        # features and can flip actions even if td/anchor paths are frozen.
+        retention = 0.0
+        if args.td_weight > 0:
+            retention = max(0.0, args.bc_weight * max(0.0, 1.0 - global_update / args.total_updates))
+            if retention > 0 and demos:
+                for x, y in [demos[k] for k in rng.choice(len(demos), min(128, len(demos)), replace=False)]:
+                    loss = retention * F.cross_entropy(q(torch.tensor(x))[None, :], torch.tensor([y]))
+                    opt.zero_grad(); loss.backward(); opt.step()
+        if args.td_weight > 0 and (epoch + 1) % 5 == 0:
             target.load_state_dict(q.state_dict()); target.eval()
         metrics, previous_actions, previous_q = fixed_state_metrics(q, fixed_states, previous_actions, previous_q)
         q.train()
-        history.append({"optimizer_update": epoch + 1, "mean_td_loss": float(np.mean(losses)),
-                        "mean_absolute_td_error": float(np.mean(abs_td_errors)),
-                        "td_error_p50": float(np.median(abs_td_errors)),
-                        "td_error_p95": float(np.quantile(abs_td_errors, .95)),
-                        "mean_sampled_reward": float(np.mean(sampled_rewards)),
-                        "sum_sampled_reward": float(np.sum(sampled_rewards)),
-                        "mean_cql_penalty": float(np.mean(cql_penalties)),
+        history.append({"optimizer_update": epoch + 1,
+                        "mean_td_loss": float(np.mean(losses)) if losses else 0.0,
+                        "mean_absolute_td_error": float(np.mean(abs_td_errors)) if abs_td_errors else 0.0,
+                        "td_error_p50": float(np.median(abs_td_errors)) if abs_td_errors else 0.0,
+                        "td_error_p95": float(np.quantile(abs_td_errors, .95)) if abs_td_errors else 0.0,
+                        "mean_sampled_reward": float(np.mean(sampled_rewards)) if sampled_rewards else 0.0,
+                        "sum_sampled_reward": float(np.sum(sampled_rewards)) if sampled_rewards else 0.0,
+                        "mean_cql_penalty": float(np.mean(cql_penalties)) if cql_penalties else 0.0,
                         "cql_alpha": args.cql_alpha,
+                        "td_weight": args.td_weight,
+                        "lr": args.lr,
                         "priority_p50": float(np.median(priorities)),
                         "priority_p95": float(np.quantile(priorities, .95)),
                         "bc_retention": retention,
@@ -293,6 +354,10 @@ def main():
                                   "optimizer_updates": args.epochs,
                                   "global_update_start": args.global_update_start,
                                   "total_updates": args.total_updates,
+                                  "anchor_policy": str(args.anchor_policy) if args.anchor_policy else None,
+                                  "anchor_weight": args.anchor_weight,
+                                  "td_weight": args.td_weight,
+                                  "lr": args.lr,
                                   "cql_alpha": args.cql_alpha,
                                   "history": history, "transitions": len(data),
                                   "rare_transitions": int(rare.sum())}, indent=2))

@@ -1,4 +1,7 @@
-param([ValidateRange(1,99)][int]$RunId = 1)
+param(
+  [ValidateRange(1,99)][int]$RunId = 1,
+  [switch]$UsePbrs
+)
 $ErrorActionPreference='Stop'
 $root='C:\Users\dash\Downloads\NewProject\safety-v2x-pipeline\SafetyOffloading\workflow_v2'
 $python='C:\Users\dash\AppData\Local\Programs\Python\Python311\python.exe'
@@ -101,13 +104,22 @@ function Invoke-Update([int]$update,[int]$epochs,[bool]$validate) {
  $replay=Join-Path $updateRoot 'replay.npz';$policy=Join-Path $updateRoot 'policy.json';$report=Join-Path $updateRoot 'optimizer_updates.json';$checkpoints=Join-Path $updateRoot 'optimizer_checkpoints'
  Copy-Item -LiteralPath $weights -Destination (Join-Path $updateRoot 'input_policy.json') -Force
  $globalUpdateStart = if ($update -le 12) { ($update - 1) * 40 } else { $totalUpdates }
- $watch=[System.Diagnostics.Stopwatch]::StartNew(); & $python (Join-Path $root 'drl\build_fresh_p4_replay.py') '--source' (Join-Path $runRoot 'rollouts') '--output' $replay;if($LASTEXITCODE -ne 0){throw "replay build failed at update $update"}
- & $python (Join-Path $root 'drl\train_fresh_p4_ddqn.py') '--seed' (100000*$RunId+$update) '--replay' $replay '--init' $weights '--output' $policy '--report' $report '--checkpoint-dir' $checkpoints '--checkpoint-every' $epochs '--epochs' $epochs '--global-update-start' $globalUpdateStart '--total-updates' $totalUpdates '--bc-weight' '0.0';if($LASTEXITCODE -ne 0){throw "Dueling DDQN update $update failed"};$watch.Stop();Write-Timing 'optimizer_block' $update $watch.Elapsed.TotalSeconds
+ $watch=[System.Diagnostics.Stopwatch]::StartNew()
+ $replayArgs=@('--source',(Join-Path $runRoot 'rollouts'),'--output',$replay)
+ if($UsePbrs){$replayArgs+='--pbrs'}
+ & $python (Join-Path $root 'drl\build_fresh_p4_replay.py') @replayArgs
+ if($LASTEXITCODE -ne 0){throw "replay build failed at update $update"}
+ & $python (Join-Path $root 'drl\train_fresh_p4_ddqn.py') '--seed' (100000*$RunId+$update) '--replay' $replay '--init' $weights '--output' $policy '--report' $report '--checkpoint-dir' $checkpoints '--checkpoint-every' $epochs '--epochs' $epochs '--global-update-start' $globalUpdateStart '--total-updates' $totalUpdates '--bc-weight' '0.0' '--cql-alpha' '0.0'
+ if($LASTEXITCODE -ne 0){throw "Dueling DDQN update $update failed"}
+ $watch.Stop();Write-Timing 'optimizer_block' $update $watch.Elapsed.TotalSeconds
  if($validate){Invoke-Validation $update}
- $weights=$policy
+ # MUST use script scope: a bare $weights=$policy inside this function only
+ # creates a local that is discarded on return, so every rollout would keep
+ # using the initial BC path forever (confirmed 2026-11-28 on Run22 B4).
+ $script:weights=$policy
 }
 New-Item -ItemType Directory -Force -Path $runRoot|Out-Null
-@{architecture='dueling_ddqn';executor='persistent_matlab_worker';run_id=$RunId;physical_seed_base=$seedBase;training_rollouts=60;optimizer_updates=480;validation_simulations=8}|ConvertTo-Json|Set-Content (Join-Path $runRoot 'run_manifest.json')
+@{architecture='dueling_ddqn';executor='persistent_matlab_worker';run_id=$RunId;physical_seed_base=$seedBase;training_rollouts=60;optimizer_updates=480;validation_simulations=8;pbrs=[bool]$UsePbrs;cql_alpha=0.0;init_weights='drl/outputs/fresh_candidate_bc.json';campaign='gate1_pbrs'}|ConvertTo-Json|Set-Content (Join-Path $runRoot 'run_manifest.json')
 
 # Startup stagger: offset runs by ~3 rollouts each so they never peak simultaneously.
 $staggerSec=($RunId-1)*420

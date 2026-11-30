@@ -14,6 +14,10 @@ cfg=fullfile(root,'config','p3_bc_selected.json');
 policy="workflow_fresh_ddqn";
 if label=="bc"
     policy="workflow_fresh_bc";
+elseif label=="expert" || label=="fresh_expert"
+    policy="workflow_fresh_expert";
+elseif label=="congestion_oracle" || label=="oracle"
+    policy="workflow_congestion_oracle";
 end
 rows=struct('seed',cell(1,numel(seeds)),'tu',cell(1,numel(seeds)), ...
     'n_success',cell(1,numel(seeds)),'n_workflows',cell(1,numel(seeds)));
