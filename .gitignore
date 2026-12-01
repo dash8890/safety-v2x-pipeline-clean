@@ -5,3 +5,13 @@ SafetyOffloading/python/__pycache__/
 *.m~
 slprj/
 codegen/
+
+# local / generated (workflow_v2 campaign)
+SafetyOffloading/workflow_v2/outputs/
+SafetyOffloading/workflow_v2/drl/__pycache__/
+SafetyOffloading/workflow_v2/drl/outputs/
+.matlab_p4_pref/
+.matlab_p4_pref_fresh/
+.matlab_p4_seed_sweep_pref/
+.cursor/
+tools/

@@ -112,10 +112,13 @@ W.fresh_demo_log=struct('t_s',{},'candidate_features',{},'action_index',{},'kind
 % a controller no-op used to return from an empty action union, not an RL
 % action; retaining every tick would drown rare placement decisions in zero
 % reward transitions.
-W.fresh_trace=struct('t_s',{},'candidate_features',{},'action_index',{},'kind',{},'detail',{},'coverage_bin',{},'utility_before',{});
+W.fresh_trace=struct('t_s',{},'candidate_features',{},'action_index',{},'kind',{},'detail',{},'coverage_bin',{},'utility_before',{},'legal_action_mask',{});
 W.fresh_exploration_mode=string(getf(cfg.workflow,'fresh_exploration_mode','none'));
 W.fresh_coverage_rate=double(getf(cfg.workflow,'fresh_coverage_rate',0));
 W.fresh_coverage_counts=zeros(1,800);
+W.fresh_single_dev_max=double(getf(cfg.workflow,'fresh_single_dev_max',0));
+W.fresh_single_dev_used=0;
+W.fresh_last_legal_mask=[];
 W.ddqn_eps=0;
 if isfield(cfg.workflow,'ddqn_eps'), W.ddqn_eps=double(cfg.workflow.ddqn_eps); end
 W.ddqn_dagger_beta=0;
@@ -594,7 +597,7 @@ if pol=="workflow_fresh_ddqn" || pol=="workflow_fresh_bc" || pol=="workflow_fres
     elseif pol=="workflow_congestion_oracle"
         [a,X]=WorkflowPolicyCongestionOracle(W);
     else
-        [a,X]=WorkflowPolicyFreshDDQN(W);
+        [a,X,W]=WorkflowPolicyFreshDDQN(W);
     end
     c=WorkflowCandidateBuilder(W); ix=0;
     for ci=1:numel(c)
@@ -603,9 +606,16 @@ if pol=="workflow_fresh_ddqn" || pol=="workflow_fresh_bc" || pol=="workflow_fres
     if ix>0 && a.kind~="STOP_PLAN"
         coverageBin=WorkflowFreshCoverageBin(a,X(ix,:));
         W.fresh_coverage_counts(coverageBin)=W.fresh_coverage_counts(coverageBin)+1;
+        legalMask=false(size(X,1),1);
+        if isfield(W,'fresh_last_legal_mask') && ~isempty(W.fresh_last_legal_mask) ...
+                && numel(W.fresh_last_legal_mask)==size(X,1)
+            legalMask=logical(W.fresh_last_legal_mask(:));
+        else
+            legalMask(:)=true; legalMask(end)=false; % fallback: assume STOP last illegal
+        end
         W.fresh_trace(end+1)=struct('t_s',nowS,'candidate_features',X,'action_index',ix, ...
             'kind',a.kind,'detail',a.detail,'coverage_bin',coverageBin, ...
-            'utility_before',totalUtility(W)); %#ok<AGROW>
+            'utility_before',totalUtility(W),'legal_action_mask',legalMask); %#ok<AGROW>
         if isfield(W,'collect_fresh_demos') && W.collect_fresh_demos
             W.fresh_demo_log(end+1)=struct('t_s',nowS,'candidate_features',X, ...
                 'action_index',ix,'kind',a.kind); %#ok<AGROW>

@@ -1,14 +1,16 @@
-function [action,X]=WorkflowPolicyFreshDDQN(W)
+function [action,X,W]=WorkflowPolicyFreshDDQN(W)
 %WORKFLOWPOLICYFRESHDDQN Candidate-index fresh-action policy entrypoint.
+% Optional W.fresh_exploration_mode:
+%   "none" / ""     — greedy (+ optional epsilon)
+%   "coverage"      — coverage-directed explore
+%   "single_dev"    — at most N alternative legal actions per episode
+%   "multi_dev"     — same mechanism with higher budget
 c=WorkflowCandidateBuilder(W); X=WorkflowFreshCandidateFeatures(W,c);
 score=bcScore(W,X);
 if isempty(score)
-    % Safe deterministic bootstrap until BC weights are supplied.
     score=2*X(:,8)-0.15*X(:,6)-0.10*X(:,9)+0.05*X(:,10);
 end
 score(categoricalKind(c,"STOP_PLAN"))=-1e6;
-% Default: mask REJECT when a local commit exists (legacy safety).
-% CPI campaign: set W.fresh_allow_reject_triage=true to allow oracle-style triage.
 allowReject=isfield(W,'fresh_allow_reject_triage') && logical(W.fresh_allow_reject_triage);
 if ~allowReject
     for i=1:numel(c)
@@ -20,17 +22,49 @@ if ~allowReject
         end
     end
 end
-legal=find(score>-1e5);
+legalMask=score>-1e5;
+legal=find(legalMask);
 eps=0; if isfield(W,'fresh_ddqn_epsilon'), eps=double(W.fresh_ddqn_epsilon); end
 coverageRate=0;
 if isfield(W,'fresh_coverage_rate'), coverageRate=double(W.fresh_coverage_rate); end
-coverageMode=isfield(W,'fresh_exploration_mode') && string(W.fresh_exploration_mode)=="coverage";
-if coverageMode && coverageRate>0 && numel(legal)>1 && rand()<coverageRate
-    ix=coveragePick(W,c,X,legal); action=c(ix); action.detail="fresh_ddqn_coverage";
-elseif eps>0 && numel(legal)>1 && rand()<eps
-    ix=legal(randi(numel(legal))); action=c(ix); action.detail="fresh_ddqn_explore";
-else
-    [~,ix]=max(score); action=c(ix); action.detail="fresh_ddqn_greedy";
+mode="none";
+if isfield(W,'fresh_exploration_mode'), mode=string(W.fresh_exploration_mode); end
+if ~isfield(W,'fresh_single_dev_used'), W.fresh_single_dev_used=0; end
+if ~isfield(W,'fresh_single_dev_max'), W.fresh_single_dev_max=0; end
+devBudget=double(W.fresh_single_dev_max);
+if mode=="single_dev" && devBudget<=0, devBudget=1; end
+if mode=="multi_dev" && devBudget<=0, devBudget=3; end
+
+[~,greedyIx]=max(score);
+didDev=false;
+if (mode=="single_dev" || mode=="multi_dev") && W.fresh_single_dev_used<devBudget && numel(legal)>1
+    legalScores=score(legal);
+    [~,ord]=sort(legalScores,'descend');
+    top=legal(ord(1:min(3,numel(ord))));
+    alts=top(top~=greedyIx);
+    if isempty(alts)
+        alts=legal(legal~=greedyIx);
+    end
+    if ~isempty(alts)
+        margins=abs(score(alts)-score(greedyIx));
+        [~,mIx]=min(margins);
+        ix=alts(mIx);
+        action=c(ix); action.detail="fresh_ddqn_single_dev";
+        W.fresh_single_dev_used=W.fresh_single_dev_used+1;
+        didDev=true;
+    end
+end
+if ~didDev
+    coverageMode=mode=="coverage";
+    if coverageMode && coverageRate>0 && numel(legal)>1 && rand()<coverageRate
+        ix=coveragePick(W,c,X,legal); action=c(ix); action.detail="fresh_ddqn_coverage";
+    elseif eps>0 && numel(legal)>1 && rand()<eps
+        ix=legal(randi(numel(legal))); action=c(ix); action.detail="fresh_ddqn_explore";
+    else
+        ix=greedyIx; action=c(ix); action.detail="fresh_ddqn_greedy";
+    end
+end
+W.fresh_last_legal_mask=legalMask;
 end
 
 function ix=coveragePick(W,c,X,legal)
@@ -41,7 +75,6 @@ end
 bins=zeros(size(legal));
 for i=1:numel(legal), bins(i)=WorkflowFreshCoverageBin(c(legal(i)),X(legal(i),:)); end
 w=1./(1+counts(bins)); w=w/sum(w); ix=legal(find(rand()<=cumsum(w),1));
-end
 end
 
 function score=bcScore(W,X)
@@ -78,12 +111,14 @@ else
     score=h*cache.w2'+cache.b2;
 end
 end
+
 function Xuse=fitFeatDim(X,din)
 d=size(X,2);
 if d==din, Xuse=X; return; end
 if d>din, Xuse=X(:,1:din); return; end
 Xuse=[X zeros(size(X,1),din-d)];
 end
+
 function tf=categoricalKind(c,k)
 tf=false(numel(c),1); for i=1:numel(c), tf(i)=c(i).kind==k; end
 end

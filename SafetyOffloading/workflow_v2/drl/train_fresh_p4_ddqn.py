@@ -131,13 +131,16 @@ def _pad_or_trim_linear_in(weight: torch.Tensor, bias: torch.Tensor, in_dim: int
     return new_w, bias
 
 
-def load_state(model: DuelingQ, path: Path) -> None:
+def load_state(model: DuelingQ, path: Path, *, strict: bool = False) -> None:
     doc = json.loads(path.read_text())
     state = doc["state_dict"]
     tensors = {k: torch.tensor(v) for k, v in state.items()}
     in_dim = int(getattr(model, "input_dim", INPUT_DIM))
+    if strict and int(doc.get("input_dim", in_dim)) != in_dim:
+        raise RuntimeError(f"strict load: checkpoint input_dim={doc.get('input_dim')} != model {in_dim}")
     if doc.get("architecture") == "dueling_ddqn":
         own = dict(model.named_parameters())
+        loaded = 0
         for k, t in tensors.items():
             key = k
             if key not in own and key.replace('.weight', '.weight_mu') in own:
@@ -145,14 +148,25 @@ def load_state(model: DuelingQ, path: Path) -> None:
             elif key not in own and key.replace('.bias', '.bias_mu') in own:
                 key = key.replace('.bias', '.bias_mu')
             if key not in own:
+                if strict:
+                    raise RuntimeError(f"strict load: unexpected key {k}")
                 continue
             if key.endswith("encoder.0.weight") or key.endswith("encoder.0.weight_mu"):
-                t, _ = _pad_or_trim_linear_in(t, own[key.replace("weight", "bias").replace("weight_mu", "bias_mu")].data, in_dim)
+                if strict and t.shape[-1] != in_dim:
+                    raise RuntimeError(f"strict load: encoder in {t.shape[-1]} != {in_dim}")
+                if not strict:
+                    t, _ = _pad_or_trim_linear_in(t, own[key.replace("weight", "bias").replace("weight_mu", "bias_mu")].data, in_dim)
             if own[key].shape == t.shape:
                 own[key].data.copy_(t)
-            elif own[key].ndim == 2 and t.ndim == 2 and own[key].shape[0] == t.shape[0]:
+                loaded += 1
+            elif not strict and own[key].ndim == 2 and t.ndim == 2 and own[key].shape[0] == t.shape[0]:
                 padded, _ = _pad_or_trim_linear_in(t, torch.zeros(t.shape[0]), own[key].shape[1])
                 own[key].data.copy_(padded)
+                loaded += 1
+            elif strict:
+                raise RuntimeError(f"strict load: shape mismatch {key}: {tuple(own[key].shape)} vs {tuple(t.shape)}")
+        if strict and loaded == 0:
+            raise RuntimeError("strict load: no parameters loaded")
         return
     if "net.0.weight" in tensors:
         w, b = _pad_or_trim_linear_in(tensors["net.0.weight"], tensors["net.0.bias"], in_dim)
@@ -250,115 +264,225 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4, help="Adam learning rate")
     parser.add_argument("--cql-alpha", type=float, default=0.0,
                         help="Conservative Q-Learning penalty weight; 0.0 disables CQL")
+    parser.add_argument("--strict-init", action="store_true",
+                        help="Fail if checkpoint dim/shapes do not match model exactly")
+    parser.add_argument("--max-optimizer-steps", type=int, default=0,
+                        help="If >0, run this many minibatch Adam steps total")
+    parser.add_argument("--minibatch-size", type=int, default=64)
+    parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument("--n-step", type=int, default=3)
+    parser.add_argument("--win-ce-weight", type=float, default=0.0,
+                        help="CE toward actions from paired explore wins (pair_du>0). "
+                             "Not BC imitation — pushes greedy argmax onto proven better actions.")
     args = parser.parse_args()
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
     torch.manual_seed(args.seed)
     data = np.load(args.replay, allow_pickle=True)["transitions"]
     rare = np.asarray([bool(x["rare"]) for x in data])
-    q = DuelingQ(); load_state(q, args.init if args.init and args.init.is_file() else BC)
-    target = DuelingQ(); target.load_state_dict(q.state_dict()); target.eval()
+    win_idx = np.flatnonzero(np.asarray([
+        float(x.get("pair_du", 0.0) or 0.0) > 0 and str(x.get("pair_role", "")) == "explore"
+        for x in data
+    ]))
+    init_path = args.init if args.init and args.init.is_file() else BC
+    init_doc = json.loads(init_path.read_text())
+    input_dim = int(init_doc.get("input_dim", INPUT_DIM))
+    q = DuelingQ(input_dim=input_dim)
+    load_state(q, init_path, strict=bool(args.strict_init))
+    target = DuelingQ(input_dim=input_dim)
+    target.load_state_dict(q.state_dict())
+    target.eval()
+    init_ref = DuelingQ(input_dim=input_dim)
+    init_ref.load_state_dict(q.state_dict())
+    init_ref.eval()
     anchor = None
     if args.anchor_policy and args.anchor_policy.is_file():
-        anchor = DuelingQ()
-        load_state(anchor, args.anchor_policy)
+        anchor = DuelingQ(input_dim=input_dim)
+        load_state(anchor, args.anchor_policy, strict=bool(args.strict_init))
         anchor.eval()
     opt = torch.optim.Adam(q.parameters(), lr=args.lr)
     priorities = np.ones(len(data), np.float64)
-    demos = load_demos()
+    demos = load_demos() if args.bc_weight > 0 else []
     history = []
     fixed_states = [torch.tensor(row["cur"]) for row in data[:min(128, len(data))]]
     previous_actions = None
     previous_q = None
-    for epoch in range(args.epochs):
-        losses = []
-        cql_penalties = []
-        abs_td_errors = []
-        sampled_rewards = []
-        global_update = args.global_update_start + epoch
-        # Replay-state CE toward the frozen warm-start policy (no Bellman).
-        # Important: thousands of Adam CE steps on an already-matched policy still
-        # move shared features and flip borderline actions elsewhere (seen as
-        # 1302 28→25 with agreement~0.99). For td_weight<=0, keep identity hold.
-        if args.td_weight <= 0:
-            losses.append(0.0)
-            abs_td_errors.append(0.0); cql_penalties.append(0.0); sampled_rewards.append(0.0)
-        elif args.td_weight > 0:
-            for idx in draw(priorities, rare, min(2000, max(512, len(data) // 2)), rng):
-                row = data[idx]
-                sampled_rewards.append(float(row["reward"]))
-                cur = torch.tensor(row["cur"]); nxt = torch.tensor(row["next"])
-                q.sample_noise()
-                _val, _adv = q.components(cur)
-                qa = (_val + _adv - _adv.mean())[int(row["action"])]
-                with torch.no_grad():
-                    if row["done"] or len(nxt) == 0:
-                        y = torch.tensor(float(row["reward"]))
-                    else:
-                        online = q(nxt); pick = int(online.argmax())
-                        y = torch.tensor(float(row["reward"])) + GAMMA3 * target(nxt)[pick]
-                td = qa - y
-                # λ=0.01 through first half (blocks 1-6), then linear decay to 0 by block 12.
-                half = args.total_updates // 2
-                if global_update < half:
-                    lam = 0.01
-                else:
-                    lam = max(0.0, 0.01 * 2.0 * (1.0 - global_update / args.total_updates))
-                cql_penalty = torch.logsumexp(q(cur), dim=0) - qa
-                loss = (args.td_weight * F.smooth_l1_loss(qa, y) + lam * _adv.mean() ** 2
-                        + args.cql_alpha * cql_penalty)
-                if anchor is not None and args.anchor_weight > 0:
-                    with torch.no_grad():
-                        anchor_target = torch.tensor([int(anchor(cur).argmax())])
-                    loss = loss + args.anchor_weight * F.cross_entropy(q(cur)[None, :], anchor_target)
-                opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(q.parameters(), 5); opt.step()
-                priorities[idx] = abs(float(td.detach())) + 1e-3
-                losses.append(float(loss.detach()))
-                cql_penalties.append(float(cql_penalty.detach()))
-                abs_td_errors.append(abs(float(td.detach())))
-        # BC retention decays globally over the full training budget.
-        # Skip when td_weight<=0 (identity hold): demo CE also Adam-steps shared
-        # features and can flip actions even if td/anchor paths are frozen.
-        retention = 0.0
-        if args.td_weight > 0:
-            retention = max(0.0, args.bc_weight * max(0.0, 1.0 - global_update / args.total_updates))
-            if retention > 0 and demos:
-                for x, y in [demos[k] for k in rng.choice(len(demos), min(128, len(demos)), replace=False)]:
-                    loss = retention * F.cross_entropy(q(torch.tensor(x))[None, :], torch.tensor([y]))
-                    opt.zero_grad(); loss.backward(); opt.step()
-        if args.td_weight > 0 and (epoch + 1) % 5 == 0:
-            target.load_state_dict(q.state_dict()); target.eval()
-        metrics, previous_actions, previous_q = fixed_state_metrics(q, fixed_states, previous_actions, previous_q)
+    bootstrap_gamma = float(args.gamma) ** int(args.n_step)
+
+    def td_step(row):
+        cur = torch.tensor(row["cur"])
+        nxt = torch.tensor(row["next"])
+        q.sample_noise()
+        _val, _adv = q.components(cur)
+        scores = _val + _adv - _adv.mean()
+        qa = scores[int(row["action"])]
+        with torch.no_grad():
+            if row["done"] or len(nxt) == 0:
+                y = torch.tensor(float(row["reward"]))
+            else:
+                online = q(nxt)
+                mask = row.get("next_mask")
+                if mask is not None and len(mask) == len(online):
+                    legal = torch.as_tensor(mask, dtype=torch.bool)
+                    if bool(legal.any()):
+                        online = online.masked_fill(~legal, float("-inf"))
+                pick = int(online.argmax())
+                y = torch.tensor(float(row["reward"])) + bootstrap_gamma * target(nxt)[pick]
+        td = qa - y
+        cql_penalty = torch.logsumexp(q(cur), dim=0) - qa
+        loss = args.td_weight * F.smooth_l1_loss(qa, y) + args.cql_alpha * cql_penalty
+        if float(args.win_ce_weight) > 0 and float(row.get("pair_du", 0.0) or 0.0) > 0 \
+                and str(row.get("pair_role", "")) == "explore":
+            loss = loss + float(args.win_ce_weight) * F.cross_entropy(
+                scores[None, :], torch.tensor([int(row["action"])]))
+        if anchor is not None and args.anchor_weight > 0:
+            with torch.no_grad():
+                anchor_target = torch.tensor([int(anchor(cur).argmax())])
+            loss = loss + args.anchor_weight * F.cross_entropy(q(cur)[None, :], anchor_target)
+        opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(q.parameters(), 5)
+        opt.step()
+        return float(loss.detach()), abs(float(td.detach())), float(cql_penalty.detach()), float(row["reward"])
+
+    def init_flip_rate() -> float:
+        if not fixed_states:
+            return 0.0
+        flips = 0
+        q.eval()
+        with torch.no_grad():
+            for x in fixed_states:
+                flips += int(int(q(x).argmax()) != int(init_ref(x).argmax()))
         q.train()
-        history.append({"optimizer_update": epoch + 1,
-                        "mean_td_loss": float(np.mean(losses)) if losses else 0.0,
-                        "mean_absolute_td_error": float(np.mean(abs_td_errors)) if abs_td_errors else 0.0,
-                        "td_error_p50": float(np.median(abs_td_errors)) if abs_td_errors else 0.0,
-                        "td_error_p95": float(np.quantile(abs_td_errors, .95)) if abs_td_errors else 0.0,
-                        "mean_sampled_reward": float(np.mean(sampled_rewards)) if sampled_rewards else 0.0,
-                        "sum_sampled_reward": float(np.sum(sampled_rewards)) if sampled_rewards else 0.0,
-                        "mean_cql_penalty": float(np.mean(cql_penalties)) if cql_penalties else 0.0,
-                        "cql_alpha": args.cql_alpha,
-                        "td_weight": args.td_weight,
-                        "lr": args.lr,
-                        "priority_p50": float(np.median(priorities)),
-                        "priority_p95": float(np.quantile(priorities, .95)),
-                        "bc_retention": retention,
-                        "global_update": global_update, **metrics})
-        print(json.dumps(history[-1]), flush=True)
-        if (epoch + 1) % args.checkpoint_every == 0:
-            write_model(args.checkpoint_dir / f"dueling_ddqn_update{epoch + 1:03d}.json", q,
-                        "dueling_double_dqn_checkpoint")
+        return float(flips) / float(len(fixed_states))
+
+    if args.max_optimizer_steps and args.max_optimizer_steps > 0:
+        steps = int(args.max_optimizer_steps)
+        batch = max(1, int(args.minibatch_size))
+        losses, abs_td_errors, cql_penalties, sampled_rewards = [], [], [], []
+        for step in range(steps):
+            # Prefer win transitions when win-CE is on and any exist.
+            if float(args.win_ce_weight) > 0 and len(win_idx):
+                n_win = max(1, batch // 2)
+                choose_win = rng.choice(win_idx, size=min(n_win, len(win_idx)), replace=len(win_idx) < n_win)
+                choose_rest = draw(priorities, rare, batch - len(choose_win), rng)
+                idxs = np.concatenate((choose_win, choose_rest))
+            else:
+                idxs = draw(priorities, rare, batch, rng)
+            batch_loss = 0.0
+            batch_td = 0.0
+            batch_cql = 0.0
+            batch_rew = 0.0
+            for idx in idxs:
+                row = data[int(idx)]
+                loss_v, td_v, cql_v, rew_v = td_step(row)
+                priorities[int(idx)] = td_v + 1e-3
+                batch_loss += loss_v; batch_td += td_v; batch_cql += cql_v; batch_rew += rew_v
+            n = float(len(idxs))
+            losses.append(batch_loss / n); abs_td_errors.append(batch_td / n)
+            cql_penalties.append(batch_cql / n); sampled_rewards.append(batch_rew / n)
+            # Hard target sync (epoch path already syncs; max_optimizer_steps previously never did).
+            if (step + 1) % 64 == 0:
+                target.load_state_dict(q.state_dict())
+                target.eval()
+            if (step + 1) % max(1, steps // 4) == 0 or step + 1 == steps:
+                metrics, previous_actions, previous_q = fixed_state_metrics(
+                    q, fixed_states, previous_actions, previous_q)
+                q.train()
+                flip = init_flip_rate()
+                history.append({
+                    "optimizer_update": step + 1,
+                    "mean_td_loss": float(np.mean(losses[-64:])),
+                    "mean_absolute_td_error": float(np.mean(abs_td_errors[-64:])),
+                    "td_error_p50": float(np.median(abs_td_errors[-64:])),
+                    "td_error_p95": float(np.quantile(abs_td_errors[-64:], .95)),
+                    "mean_sampled_reward": float(np.mean(sampled_rewards[-64:])),
+                    "sum_sampled_reward": float(np.sum(sampled_rewards[-64:])),
+                    "mean_cql_penalty": float(np.mean(cql_penalties[-64:])),
+                    "cql_alpha": args.cql_alpha, "td_weight": args.td_weight,
+                    "win_ce_weight": args.win_ce_weight,
+                    "n_win_transitions": int(len(win_idx)),
+                    "init_action_flip_rate": flip,
+                    "lr": args.lr, "bc_retention": 0.0,
+                    "minibatch_size": batch,
+                    "global_update": args.global_update_start + step,
+                    "input_dim": input_dim, **metrics})
+                print(json.dumps(history[-1]), flush=True)
+    else:
+        for epoch in range(args.epochs):
+            losses = []
+            cql_penalties = []
+            abs_td_errors = []
+            sampled_rewards = []
+            global_update = args.global_update_start + epoch
+            if args.td_weight <= 0:
+                losses.append(0.0)
+                abs_td_errors.append(0.0); cql_penalties.append(0.0); sampled_rewards.append(0.0)
+            elif args.td_weight > 0:
+                for idx in draw(priorities, rare, min(2000, max(512, len(data) // 2)), rng):
+                    row = data[idx]
+                    sampled_rewards.append(float(row["reward"]))
+                    cur = torch.tensor(row["cur"])
+                    q.sample_noise()
+                    _val, _adv = q.components(cur)
+                    loss_v, td_v, cql_v, _rew = td_step(row)
+                    half = args.total_updates // 2
+                    if global_update < half:
+                        lam = 0.01
+                    else:
+                        lam = max(0.0, 0.01 * 2.0 * (1.0 - global_update / args.total_updates))
+                    if lam > 0:
+                        loss_reg = lam * (_adv.mean() ** 2)
+                        opt.zero_grad(); loss_reg.backward(); opt.step()
+                    priorities[idx] = td_v + 1e-3
+                    losses.append(loss_v)
+                    cql_penalties.append(cql_v)
+                    abs_td_errors.append(td_v)
+            retention = 0.0
+            if args.td_weight > 0:
+                retention = max(0.0, args.bc_weight * max(0.0, 1.0 - global_update / args.total_updates))
+                if retention > 0 and demos:
+                    for x, y in [demos[k] for k in rng.choice(len(demos), min(128, len(demos)), replace=False)]:
+                        loss = retention * F.cross_entropy(q(torch.tensor(x))[None, :], torch.tensor([y]))
+                        opt.zero_grad(); loss.backward(); opt.step()
+            if args.td_weight > 0 and (epoch + 1) % 5 == 0:
+                target.load_state_dict(q.state_dict()); target.eval()
+            metrics, previous_actions, previous_q = fixed_state_metrics(q, fixed_states, previous_actions, previous_q)
+            q.train()
+            history.append({"optimizer_update": epoch + 1,
+                            "mean_td_loss": float(np.mean(losses)) if losses else 0.0,
+                            "mean_absolute_td_error": float(np.mean(abs_td_errors)) if abs_td_errors else 0.0,
+                            "td_error_p50": float(np.median(abs_td_errors)) if abs_td_errors else 0.0,
+                            "td_error_p95": float(np.quantile(abs_td_errors, .95)) if abs_td_errors else 0.0,
+                            "mean_sampled_reward": float(np.mean(sampled_rewards)) if sampled_rewards else 0.0,
+                            "sum_sampled_reward": float(np.sum(sampled_rewards)) if sampled_rewards else 0.0,
+                            "mean_cql_penalty": float(np.mean(cql_penalties)) if cql_penalties else 0.0,
+                            "cql_alpha": args.cql_alpha,
+                            "td_weight": args.td_weight,
+                            "lr": args.lr,
+                            "priority_p50": float(np.median(priorities)),
+                            "priority_p95": float(np.quantile(priorities, .95)),
+                            "bc_retention": retention,
+                            "global_update": global_update,
+                            "input_dim": input_dim, **metrics})
+            print(json.dumps(history[-1]), flush=True)
+            if (epoch + 1) % args.checkpoint_every == 0:
+                write_model(args.checkpoint_dir / f"dueling_ddqn_update{epoch + 1:03d}.json", q,
+                            "dueling_double_dqn_checkpoint")
     write_model(args.output, q, "dueling_double_dqn")
     args.report.write_text(json.dumps({"architecture": "dueling_ddqn", "seed": args.seed,
                                   "optimizer_updates": args.epochs,
+                                  "max_optimizer_steps": args.max_optimizer_steps,
                                   "global_update_start": args.global_update_start,
                                   "total_updates": args.total_updates,
+                                  "input_dim": input_dim,
                                   "anchor_policy": str(args.anchor_policy) if args.anchor_policy else None,
                                   "anchor_weight": args.anchor_weight,
                                   "td_weight": args.td_weight,
                                   "lr": args.lr,
                                   "cql_alpha": args.cql_alpha,
+                                  "gamma": args.gamma,
+                                  "n_step": args.n_step,
                                   "history": history, "transitions": len(data),
                                   "rare_transitions": int(rare.sum())}, indent=2))
 

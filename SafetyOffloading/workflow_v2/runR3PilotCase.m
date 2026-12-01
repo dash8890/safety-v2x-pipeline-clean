@@ -19,6 +19,7 @@ freshExplorationMode="";
 freshCoverageRate=NaN;
 freshWeightsJson="";
 allowRejectTriage=false;
+freshSingleDevMax=NaN;
 for i=1:2:numel(varargin)
     switch string(varargin{i})
         case "radio_mode", radioMode=string(varargin{i+1});
@@ -30,6 +31,7 @@ for i=1:2:numel(varargin)
         case "fresh_coverage_rate", freshCoverageRate=double(varargin{i+1});
         case "fresh_weights_json", freshWeightsJson=string(varargin{i+1});
         case "fresh_allow_reject_triage", allowRejectTriage=logical(varargin{i+1});
+        case "fresh_single_dev_max", freshSingleDevMax=double(varargin{i+1});
     end
 end
 
@@ -62,6 +64,7 @@ if strlength(freshWeightsJson)>0
     cfg.workflow.fresh_weights_json=char(freshWeightsJson);
 end
 if allowRejectTriage, cfg.workflow.fresh_allow_reject_triage=true; end
+if ~isnan(freshSingleDevMax), cfg.workflow.fresh_single_dev_max=freshSingleDevMax; end
 cfgPath=fullfile(caseRoot,'config.json');
 fid=fopen(cfgPath,'w'); fprintf(fid,'%s',jsonencode(cfg,'PrettyPrint',true)); fclose(fid);
 
